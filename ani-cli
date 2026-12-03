@@ -1,6 +1,6 @@
 #!/bin/sh
 
-version_number="5.2.1"
+version_number="5.3.0"
 
 # UI
 
@@ -53,6 +53,8 @@ help_info() {
     Options:
       -c, --continue
         Continue watching from history
+      --dashboard
+        Show your watch history with cover art and episode titles, and resume the next episode
       -d, --download
         Download the video instead of playing it
       -D, --delete
@@ -144,6 +146,7 @@ cleanup() {
     [ "$player_function" = "android_mpv" ] && : >"/storage/emulated/0/mpv/mpv.config.mp4" 2>/dev/null
     tput sgr0               # clears colors
     rm -f "${histfile}.new" # remove temp logfile
+    rm -rf "$hist_dir/.dash.$$" "$hist_dir/.dash-res.$$" "$hist_dir/.dash-entries.$$" 2>/dev/null
 }
 
 # SCRAPING
@@ -187,12 +190,42 @@ miruro_search() {
             s/^(.*)\n.*anilist:\["([^"]+)"\].*\n(.*)$/\2:\1\t\3/p'
 }
 
+miruro_dash_search() {
+    _ds_page="$(miruro_curl "$miruro_base/search" --get --data-urlencode "q=$1")" || return 1
+    _ds_item="$(printf "%s" "$_ds_page" | grep 'items:\[' | sed 's/.*items:\[//; s/\],entityItems:.*//; s/},{id:"/}\n{id:"/g' |
+        grep -m 1 -F "anilist:[\"$2\"]")"
+    [ -n "$_ds_item" ] || return 1
+    _ds_al="$(printf "%s" "$_ds_item" | sed -nE 's/.*anilist:\["([^"]+)"\].*/\1/p')"
+    _ds_id="$(printf "%s" "$_ds_item" | sed -nE 's/^\{id:"([^"]+)".*/\1/p')"
+    _ds_mal="$(printf "%s" "$_ds_item" | sed -nE 's/.*mal:\["([^"]*)"\].*/\1/p')"
+    _ds_cover="$(printf "%s" "$_ds_item" | sed -nE 's/.*cover_url:"([^"]*)".*/\1/p')"
+    _ds_status="$(printf "%s" "$_ds_item" | sed -nE 's/.*status:"([^"]*)".*/\1/p')"
+    _ds_score="$(printf "%s" "$_ds_item" | sed -nE 's/.*average_score:([0-9]+).*/\1/p')"
+    _ds_count="$(printf "%s" "$_ds_item" | sed -nE 's/.*episode_count:([0-9]+).*/\1/p')"
+    _ds_title="$(printf "%s" "$_ds_item" | sed -nE 's/.*english:"([^"]*)".*/\1/p')"
+    [ -n "$_ds_title" ] || _ds_title="$(printf "%s" "$_ds_item" | sed -nE 's/.*romaji:"([^"]*)".*/\1/p')"
+    _ds_title="$(printf "%s" "$_ds_title" | tr '\t\n\r' '   ')"
+    printf '%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\n' "$_ds_al" "$_ds_title" "$_ds_id" "$_ds_cover" "$_ds_status" "$_ds_score" "$_ds_count" "$_ds_mal"
+}
+
 miruro_episodes() {
     _ep_show="${1#*:}"
     _ep_show="${_ep_show%%:*}"
     _ep_page="$(miruro_curl "$miruro_base/watch/$_ep_show/x?ep=1")" || return 1
     printf "%s" "$_ep_page" | grep -oE '[,{;]number:[0-9]+([.][0-9]+)?|[.]number=[0-9]+([.][0-9]+)?' |
         sed 's/^[,{;]number://; s/^[.]number=//' | LC_ALL=C sort -nu
+}
+
+miruro_episode_titles() {
+    _et_show="${1#*:}"
+    _et_show="${_et_show%%:*}"
+    _et_page="$(miruro_curl "$miruro_base/watch/$_et_show/x?ep=1")" || return 1
+    {
+        printf "%s\n" "$_et_page" | grep -oE '\{id:"[^"]*",number:[0-9]+([.][0-9]+)?,title:"[^"]*"' |
+            sed -nE 's/^\{id:"[^"]*",number:([0-9]+([.][0-9]+)?),title:"([^"]*)".*/\1\t\3/p'
+        printf "%s\n" "$_et_page" | grep -oE '[a-zA-Z0-9_]+\.number=[0-9]+([.][0-9]+)?;[a-zA-Z0-9_]+\.title="[^"]*"' |
+            sed -nE 's/^.*\.number=([0-9]+([.][0-9]+)?);.*\.title="([^"]*)".*/\1\t\3/p'
+    } | LC_ALL=C sort -t "$(printf '\t')" -k1,1n
 }
 
 miruro_m3u8() {
@@ -355,7 +388,7 @@ process_hist_entry() {
 update_history() {
     _al="${anime_id#al:}"
     _al="${_al%%:*}"
-    _title=$(printf '%s' "$anime_title" | tr '\n\r' '  ')
+    _title=$(printf '%s' "$anime_title" | tr '\n\r\t' '   ')
     while IFS="$(printf '\t')" read -r e i t _ || [ -n "$e" ]; do
         [ -n "$e" ] || continue
         i="${i#al:}"
@@ -364,6 +397,203 @@ update_history() {
         printf '%s\tal:%s\t%s\n' "$e" "$i" "$t"
     done <"$histfile" >"${histfile}.new"
     printf "%s\tal:%s\t%s\n" "$ep_no" "$_al" "$_title" >>"${histfile}.new" && mv "${histfile}.new" "$histfile"
+    _now="$(date '+%Y-%m-%dT%H:%M:%S')"
+    printf "%s\tal:%s\t%s\t%s\n" "$_now" "$_al" "$ep_no" "$_title" >>"$watch_log"
+}
+
+# DASHBOARD
+
+dashboard_renderer() {
+    case "${ANI_CLI_DASHBOARD_IMAGE:-auto}" in
+        symbols | kitty | iterm | sixel | sixels) ;;
+        *)
+            if { [ -n "$KITTY_WINDOW_ID" ] || [ -n "$GHOSTTY_RESOURCES_DIR" ]; } && command -v kitten >/dev/null 2>&1; then
+                printf kitten && return 0
+            fi
+            ;;
+    esac
+    command -v chafa >/dev/null 2>&1 && printf chafa && return 0
+    command -v viu >/dev/null 2>&1 && printf viu && return 0
+    command -v img2txt >/dev/null 2>&1 && printf img2txt && return 0
+    return 1
+}
+
+dashboard_fetch_cover() {
+    [ -n "$2" ] && [ ! -s "$1" ] || return 0
+    if "$curl_exe" -fsSL -A "$agent" --max-time 10 "$2" -o "$1.tmp.$$" 2>/dev/null; then
+        mv "$1.tmp.$$" "$1"
+    else
+        rm -f "$1.tmp.$$"
+    fi
+}
+
+dashboard_collect() {
+    _dc_tmp="$hist_dir/.dash.$$"
+    mkdir -p "$_dc_tmp" || return 1
+    while IFS="$(printf '\t')" read -r _dc_ep _dc_id _dc_title _ || [ -n "$_dc_ep" ]; do
+        [ -n "$_dc_ep" ] || continue
+        _dc_al="${_dc_id#al:}"
+        _dc_al="${_dc_al%%:*}"
+        case "$_dc_al" in '' | *[!0-9]*) continue ;; *) : ;; esac
+        printf '%s\t%s\t%s\n' "$_dc_ep" "$_dc_title" "0" >"$_dc_tmp/$_dc_al"
+    done <"$histfile"
+    while IFS="$(printf '\t')" read -r _dc_ts _dc_id _dc_ep _dc_title _ || [ -n "$_dc_ts" ]; do
+        [ -n "$_dc_ts" ] || continue
+        _dc_al="${_dc_id#al:}"
+        _dc_al="${_dc_al%%:*}"
+        case "$_dc_al" in '' | *[!0-9]*) continue ;; *) : ;; esac
+        printf '%s\t%s\t%s\n' "$_dc_ep" "$_dc_title" "$_dc_ts" >"$_dc_tmp/$_dc_al"
+    done <"$watch_log"
+    for _dc_f in "$_dc_tmp"/*; do
+        [ -f "$_dc_f" ] || continue
+        IFS="$(printf '\t')" read -r _dc_ep _dc_title _dc_ts <"$_dc_f"
+        printf '%s\t%s\t%s\t%s\n' "$_dc_ts" "${_dc_f##*/}" "$_dc_ep" "$_dc_title"
+    done
+    rm -rf "$_dc_tmp"
+}
+
+dashboard_resolve() {
+    _dr_ts="$1" _dr_al="$2" _dr_last="$3" _dr_title="$4"
+    _dr_title="$(printf '%s' "$_dr_title" | tr '\t\n\r' '   ')"
+    _dr_orig_title="$_dr_title"
+    _dr_dir="$hist_dir/dash-cache"
+    mkdir -p "$_dr_dir"
+    _dr_res="$(miruro_dash_search "$_dr_title" "$_dr_al" 2>/dev/null)" || _dr_res=""
+    if [ -z "$_dr_res" ]; then
+        printf '%s\t%s\t\t%s\t%s\n' "$_dr_ts" "$_dr_al" "$_dr_last" "$_dr_title - ep $_dr_last"
+        return 0
+    fi
+    IFS="$(printf '\t')" read -r _dr_al _dr_title _dr_prov _dr_cover _dr_status _dr_score _dr_count _dr_mal <<EOF
+$_dr_res
+EOF
+    [ -n "$_dr_title" ] || _dr_title="$_dr_orig_title"
+    _dr_next="" _dr_end="" _dr_next_title="" _dr_last_title=""
+    _dr_eps_meta="$(miruro_episode_titles "$_dr_prov" 2>/dev/null)" || _dr_eps_meta=""
+    _dr_tab="$(printf '\t')"
+    if [ -n "$_dr_eps_meta" ]; then
+        printf '%s\n' "$_dr_eps_meta" >"$_dr_dir/$_dr_al.episodes"
+        _dr_eps="$(printf '%s\n' "$_dr_eps_meta" | cut -f 1)"
+    else
+        _dr_eps="$(miruro_episodes "$_dr_prov" 2>/dev/null)" || _dr_eps=""
+        rm -f "$_dr_dir/$_dr_al.episodes"
+    fi
+    if [ -n "$_dr_eps" ]; then
+        _dr_rx="$(printf '%s' "$_dr_last" | sed 's|[.]|\\.|g')"
+        if printf '%s\n' "$_dr_eps" | grep -q "^$_dr_rx$"; then
+            _dr_next="$(printf '%s\n' "$_dr_eps" | sed -n "/^$_dr_rx$/{n;p;}")"
+            [ -z "$_dr_next" ] && _dr_end=1
+        fi
+    fi
+    if [ -n "$_dr_eps_meta" ]; then
+        _dr_last_title="$(printf '%s\n' "$_dr_eps_meta" | grep -m 1 "^$_dr_rx${_dr_tab}" | cut -f 2)"
+        [ -n "$_dr_next" ] && _dr_next_title="$(printf '%s\n' "$_dr_eps_meta" | grep -m 1 "^$_dr_next${_dr_tab}" | cut -f 2)"
+    fi
+    printf '%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\n' "$_dr_title" "$_dr_cover" "$_dr_status" "$_dr_score" "$_dr_count" "$_dr_next" "$_dr_al:$_dr_prov:$_dr_mal" "$_dr_last" "$_dr_next_title" "$_dr_last_title" >"$_dr_dir/$_dr_al.meta"
+    [ -n "$dash_renderer" ] && dashboard_fetch_cover "$_dr_dir/$_dr_al.jpg" "$_dr_cover"
+    _dr_disp="$_dr_title - ep $_dr_last"
+    [ -n "$_dr_next" ] && _dr_disp="$_dr_disp -> $_dr_next${_dr_next_title:+ ($_dr_next_title)}"
+    [ -n "$_dr_end" ] && _dr_disp="$_dr_title - ep $_dr_last (end)"
+    [ -n "$_dr_end" ] && [ "$_dr_status" != "FINISHED" ] && _dr_disp="$_dr_title - ep $_dr_last (caught up)"
+    [ -n "$_dr_ts" ] && [ "$_dr_ts" != "0" ] && _dr_disp="$_dr_disp - ${_dr_ts%%T*}"
+    printf '%s\t%s\t%s\t%s\t%s\n' "$_dr_ts" "$_dr_al" "$_dr_next" "$_dr_last" "$_dr_disp"
+}
+
+dashboard_list() {
+    _dl_tmp="$hist_dir/.dash-res.$$"
+    _dl_entries="$hist_dir/.dash-entries.$$"
+    mkdir -p "$_dl_tmp" || return 1
+    dashboard_collect >"$_dl_entries" || {
+        rm -rf "$_dl_tmp" "$_dl_entries"
+        return 1
+    }
+    while IFS="$(printf '\t')" read -r _dl_ts _dl_al _dl_ep _dl_title _ || [ -n "$_dl_ts" ]; do
+        [ -n "$_dl_al" ] || continue
+        dashboard_resolve "$_dl_ts" "$_dl_al" "$_dl_ep" "$_dl_title" >"$_dl_tmp/$_dl_al" &
+    done <"$_dl_entries"
+    wait
+    sort -r "$_dl_tmp"/* 2>/dev/null
+    rm -rf "$_dl_tmp" "$_dl_entries"
+}
+
+dashboard_select() {
+    _dsel_list="$(cat -)"
+    if [ "$menu_program" = "fzf" ]; then
+        # shellcheck disable=SC2086
+        printf '%s\n' "$_dsel_list" | fzf --reverse --cycle --prompt "Continue watching: " \
+            --delimiter "$(printf '\t')" --with-nth 5 \
+            --preview "\"$_self\" --dashboard-preview {2}" \
+            --preview-window "right,55%,border-left" \
+            --header "Enter: resume | Esc: quit" $menu_extra_flags
+    else
+        _dsel_pick="$(printf '%s\n' "$_dsel_list" | cut -f 2,5 | tr '\t' ' ' | menu "Continue watching: " "" "$menu_extra_flags")"
+        [ -n "$_dsel_pick" ] || return 1
+        _dsel_al="${_dsel_pick%% *}"
+        printf '%s\n' "$_dsel_list" | grep -F "$_dsel_al$(printf '\t')" | head -n 1
+    fi
+}
+
+dashboard_preview() {
+    _dp_al="$1"
+    _dp_meta="$hist_dir/dash-cache/$_dp_al.meta"
+    _dp_title="" _dp_cover="" _dp_status="" _dp_score="" _dp_count="" _dp_next="" _dp_addr="" _dp_last="" _dp_next_title="" _dp_last_title=""
+    [ -f "$_dp_meta" ] && IFS="$(printf '\t')" read -r _dp_title _dp_cover _dp_status _dp_score _dp_count _dp_next _dp_addr _dp_last _dp_next_title _dp_last_title <"$_dp_meta"
+    [ -n "$_dp_title" ] || _dp_title="$(grep -F "$(printf '\t')al:$_dp_al$(printf '\t')" "$watch_log" 2>/dev/null | tail -n 1 | cut -f 4)"
+    _dp_renderer="$(dashboard_renderer)"
+    _dp_img="$hist_dir/dash-cache/$_dp_al.jpg"
+    [ -n "$_dp_renderer" ] && dashboard_fetch_cover "$_dp_img" "$_dp_cover"
+    if [ -n "$_dp_renderer" ] && [ -s "$_dp_img" ]; then
+        _dp_cols="${FZF_PREVIEW_COLUMNS:-50}"
+        _dp_rows="${FZF_PREVIEW_LINES:-30}"
+        _dp_img_rows=$((_dp_rows - 15))
+        [ "$_dp_img_rows" -lt 8 ] && _dp_img_rows=8
+        [ "$_dp_img_rows" -gt 24 ] && _dp_img_rows=24
+        case "$_dp_renderer" in
+            kitten)
+                kitten icat --clear --transfer-mode=memory --unicode-placeholder --stdin=no \
+                    --place="${_dp_cols}x${_dp_img_rows}@0x0" "$_dp_img" | sed '$d'
+                printf '\033[m\n'
+                ;;
+            chafa)
+                _dp_fmt="${ANI_CLI_DASHBOARD_IMAGE:-auto}"
+                if { [ -n "$KITTY_WINDOW_ID" ] || [ -n "$GHOSTTY_RESOURCES_DIR" ]; } && { [ "$_dp_fmt" = "auto" ] || [ "$_dp_fmt" = "kitty" ]; }; then
+                    printf '\033_Ga=d,d=A\033\\'
+                fi
+                case "$_dp_fmt" in
+                    auto | '') chafa --animate off --size "${_dp_cols}x${_dp_img_rows}" "$_dp_img" ;;
+                    sixel) chafa -f sixels --animate off --size "${_dp_cols}x${_dp_img_rows}" "$_dp_img" ;;
+                    symbols | kitty | iterm | sixels) chafa -f "$_dp_fmt" --animate off --size "${_dp_cols}x${_dp_img_rows}" "$_dp_img" ;;
+                    *) chafa --animate off --size "${_dp_cols}x${_dp_img_rows}" "$_dp_img" ;;
+                esac
+                ;;
+            viu) viu -w "$_dp_cols" -h "$_dp_img_rows" "$_dp_img" ;;
+            img2txt) img2txt -W "$_dp_cols" -H "$_dp_img_rows" "$_dp_img" ;;
+            *) : ;;
+        esac
+    fi
+    printf '\033[1m%s\033[0m\n' "${_dp_title:-Unknown}"
+    _dp_info="$_dp_status"
+    [ -n "$_dp_score" ] && _dp_info="${_dp_info:+$_dp_info | }score $_dp_score"
+    [ -n "$_dp_count" ] && _dp_info="${_dp_info:+$_dp_info | }$_dp_count episodes"
+    [ -n "$_dp_info" ] && printf '%s\n' "$_dp_info"
+    printf '\n'
+    [ -n "$_dp_last" ] && printf 'Last watched: episode %s%s\n' "$_dp_last" "${_dp_last_title:+ - $_dp_last_title}"
+    [ -n "$_dp_next" ] && printf 'Next up: episode %s%s\n' "$_dp_next" "${_dp_next_title:+ - $_dp_next_title}"
+    [ -z "$_dp_next" ] && [ -n "$_dp_last" ] && printf 'Next up: pick an episode\n'
+    printf '\nRecent:\n'
+    _dp_tab="$(printf '\t')"
+    _dp_eps_file="$hist_dir/dash-cache/$_dp_al.episodes"
+    grep -F "${_dp_tab}al:${_dp_al}${_dp_tab}" "$watch_log" 2>/dev/null | tail -n 6 | while IFS="$_dp_tab" read -r _dp_ts _dp_id _dp_ep _dp_logtitle _ || [ -n "$_dp_ts" ]; do
+        [ -n "$_dp_ep" ] || continue
+        _dp_ep_title=""
+        [ -f "$_dp_eps_file" ] && _dp_ep_title="$(grep -F -m 1 "${_dp_ep}${_dp_tab}" "$_dp_eps_file" 2>/dev/null | cut -f 2)"
+        if [ -n "$_dp_ep_title" ]; then
+            printf '  ep %s  %s  %s\n' "$_dp_ep" "$_dp_ep_title" "${_dp_ts%%T*}"
+        else
+            printf '  ep %s  %s\n' "$_dp_ep" "${_dp_ts%%T*}"
+        fi
+    done
+    printf '\n'
+    [ -z "$_dp_renderer" ] && printf 'Install kitten, chafa, viu or img2txt for cover art.\n'
 }
 
 # PLAYING
@@ -522,7 +752,14 @@ fi
 hist_dir="${ANI_CLI_HIST_DIR:-${XDG_STATE_HOME:-$HOME/.local/state}/ani-cli}"
 [ ! -d "$hist_dir" ] && mkdir -p "$hist_dir"
 histfile="$hist_dir/ani-hsts"
+watch_log="$hist_dir/ani-watch-log"
 [ ! -f "$histfile" ] && : >"$histfile"
+[ ! -f "$watch_log" ] && : >"$watch_log"
+dash_renderer="$(dashboard_renderer)"
+case "$0" in
+    */*) _self="$0" ;;
+    *) _self="$(command -v "$0" 2>/dev/null)" || _self="./$0" ;;
+esac
 
 source="${ANI_CLI_DEFAULT_SOURCE:-search}"
 branch="${ANI_CLI_BRANCH:-master}"
@@ -558,11 +795,19 @@ while [ $# -gt 0 ]; do
             shift
             ;;
         -c | --continue) source=history ;;
+        --dashboard) source=dashboard ;;
+        --dashboard-preview)
+            [ $# -lt 2 ] && die "missing argument!"
+            dashboard_preview "$2"
+            exit 0
+            ;;
         -d | --download)
             player_function=download
             ;;
         -D | --delete)
             : >"$histfile"
+            : >"$watch_log"
+            rm -rf "$hist_dir/dash-cache"
             exit 0
             ;;
         -l | --logview)
@@ -620,6 +865,22 @@ trap 'cleanup; exit 1' INT HUP TERM
 
 # searching
 case "$source" in
+    dashboard)
+        info "Loading watch history..."
+        anime_list="$(dashboard_list)" || exit 1
+        [ -z "$anime_list" ] && die "No watch history yet!"
+        _dash_sel="$(printf '%s\n' "$anime_list" | dashboard_select)" || exit 1
+        [ -n "$_dash_sel" ] || exit 1
+        _dash_al="$(printf '%s' "$_dash_sel" | cut -f 2)"
+        _dash_meta="$hist_dir/dash-cache/$_dash_al.meta"
+        [ -f "$_dash_meta" ] || die "Could not resolve '$_dash_al'. Check your connection and try again."
+        IFS="$(printf '\t')" read -r anime_title _dash_cover _dash_status _dash_score _dash_count _dash_next anime_id _dash_last _dash_next_title _ <"$_dash_meta"
+        [ -n "$_dash_next" ] && info "Resuming episode $_dash_next${_dash_next_title:+ - $_dash_next_title}"
+        ep_list="$(miruro_episodes "$anime_id")" || exit 1
+        [ -n "$_dash_next" ] && ep_no="$_dash_next"
+        [ -z "$ep_no" ] && ep_no=$(printf "%s" "$ep_list" | nth "Select episode: " "$menu_multi_flag")
+        [ -z "$ep_no" ] && die "Invalid episode selection"
+        ;;
     history)
         anime_list=$(while IFS="$(printf '\t')" read -r ep_no anime_id anime_title _ || [ -n "$ep_no" ]; do
             process_hist_entry &

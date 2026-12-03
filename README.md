@@ -544,6 +544,7 @@ apk del grep sed curl fzf git ffmpeg ncurses
 - ffmpeg - m3u8 Downloader (fallback)
 - fzf - User interface
 - ani-skip (optional, for auto-skipping anime intros)
+- kitten (optional, for native cover art in kitty), chafa, viu or img2txt (optional, for cover art in the dashboard)
 - patch - Self updating
 
 ### Ani-Skip
@@ -568,6 +569,7 @@ Ani-skip uses the external lua script function of mpv and as such â€“ for now â€
 * How can I download? - Use `-d`, it will download into your working directory.
 * Can i change download folder? - Yes, set the `ANI_CLI_DOWNLOAD_DIR` to your desired location.
 * How can I bulk download? - `Use -d -e firstepisode-lastepisode`, for example `ani-cli onepiece -d -e 1-1000`.
+* Is there a dashboard? - Yes, run `ani-cli --dashboard` to see your watch history with cover art, episode titles, and resume the next episode. In kitty, install `kitten` for native image previews; otherwise install `chafa`, `viu` or `img2txt`. Set `ANI_CLI_DASHBOARD_IMAGE=symbols` if you prefer ANSI art or your terminal shows image artifacts.
 
 **Note:** All features are documented in `ani-cli --help`.
 
